@@ -2,21 +2,22 @@
 
 一个面向北京信息科技大学（BISTU）校园网认证环境的轻量级 Docker 自动登录容器。
 
-项目使用 BusyBox 作为基础镜像，不依赖 cron、Python、curl 等额外运行环境。容器启动后由一个常驻 Shell 脚本循环检查互联网连通性，在检测到离线时自动获取校园网出口 IP/MAC、拼接认证请求并尝试重新登录。
+容器使用 Alpine Linux 和 BusyBox。启动后由一个常驻 Shell 脚本循环检查互联网连通性，在检测到离线时自动获取校园网出口 IP/MAC、拼接认证请求并尝试重新登录。
 
 ## 功能特点
 
-- **轻量化**：基于 `busybox:1.38.0-musl`，适合 OpenWrt、软路由和其他嵌入式 Linux 设备。
+- **轻量化**：基于 Alpine Linux，适合 OpenWrt、软路由和其他嵌入式 Linux 设备。
 - **无需 cron**：PID 1 直接运行检测 → 登录 → `sleep` 循环，不依赖额外定时服务。
 - **多架构镜像**：GitHub Actions 自动构建 `amd64`、`arm64`、`arm/v7` 和 `arm/v6` 镜像。
 - **自动检测 IP/MAC**：根据到认证服务器的实际路由自动判断出口接口、IPv4 地址和 MAC 地址。
+- **可选网卡绑定**：在 `login.conf` 中设置 `BIND_INTERFACE`，让联网探测和认证请求使用指定网卡。
 - **支持强制覆盖**：`CLIENT_IP` 和 `CLIENT_MAC` 可以分别覆盖自动检测结果。
 - **外部配置文件**：统一从 `/data/login.conf` 读取配置。
 - **双路日志**：日志同时输出到容器标准输出和 `/data/log/YYYY-MM-DD.log`。
 - **自动日志清理**：默认保留最近 7 天的日志，可配置。
-- **调试模式**：开启后记录更详细的检测和认证信息，并保存最后一次认证返回内容及 `wget` stderr。
+- **调试模式**：开启后记录更详细的检测和认证信息，并保存最后一次认证返回内容及请求工具的标准错误输出。
 - **减少闪存写入**：普通模式仅在网络状态变化、执行认证或出现异常时记录关键日志。
-- **最小权限运行**：根文件系统只读，仅保留 `ping` 所需的 `NET_RAW` capability。
+- **最小权限运行**：根文件系统只读，仅保留联网探测和网卡绑定所需的 `NET_RAW` capability。
 
 ## 目录结构
 
@@ -138,6 +139,7 @@ BISTU_LOGIN_IMAGE=ghcr.io/lonespectator/bistu-net-login:latest \
 | `PING_IP` | `223.6.6.6` | 用于判断互联网是否已经连通的目标 IP |
 | `LOG_RETENTION_DAYS` | `7` | 日志保留天数 |
 | `DEBUG` | `false` | 是否开启详细调试日志 |
+| `BIND_INTERFACE` | 空 | 指定联网探测和认证使用的 Linux 网卡名，留空时沿用系统路由 |
 | `CLIENT_IP` | 自动检测 | 强制指定提交给认证服务器的客户端 IPv4 地址 |
 | `CLIENT_MAC` | 自动检测 | 强制指定提交给认证服务器的客户端 MAC 地址 |
 
@@ -155,6 +157,9 @@ PASSWORD=your_password
 # LOG_RETENTION_DAYS=7
 # DEBUG=false
 
+# 可选。指定联网探测和认证使用的网卡
+# BIND_INTERFACE=phy0-sta0
+
 # 留空或不填写时自动检测
 # CLIENT_IP=10.153.123.123
 # CLIENT_MAC=9f:c5:a6:0c:61:9b
@@ -168,9 +173,23 @@ CLIENT_MAC=9f:c5:a6:0c:61:9b
 
 MAC 地址中的 `:`、`-` 或 `.` 会在发送认证请求前自动去除并转换为小写格式。
 
+### 指定网卡
+
+有多个出口时，可以在 `/data/login.conf` 中填写 Linux 网卡名。例如，OpenWrt 的校园网无线接口实际设备名是 `phy0-sta0` 时，填写：
+
+```ini
+BIND_INTERFACE=phy0-sta0
+```
+
+重启容器后，联网探测和认证请求会绑定到该网卡，自动检测客户端 IP/MAC 时也会使用该网卡。`CLIENT_IP` 和 `CLIENT_MAC` 仍可覆盖提交给认证服务器的值。指定网卡缺失或没有可用路由时，本轮请求失败，服务会在下轮继续尝试。容器继续使用 `network_mode: host`，绑定仅作用于本服务的请求。
+
+该网卡需要有到认证服务器和 `PING_IP` 的 IPv4 路由。在多出口的 OpenWrt 上，可用 `ip -4 route get 223.6.6.6 oif phy0-sta0` 检查绑定网卡后的探测路由，按需替换地址与设备名。直接运行 `login.sh` 时，绑定功能需要支持 `oif` 的 `ip`、支持 `-I` 的 `ping` 和 `curl`。容器镜像已内置这些工具。
+
+省略 `BIND_INTERFACE` 或设为空值时，脚本沿用系统路由并继续使用 `wget` 认证。
+
 ## IP/MAC 自动检测
 
-脚本首先查询到认证服务器的实际路由：
+默认情况下，脚本首先查询到认证服务器的实际路由：
 
 ```sh
 ip route get 10.144.49.2
@@ -232,12 +251,12 @@ DEBUG=true
 - 最终使用的客户端 IP/MAC；
 - IP/MAC 是否来自手动覆盖；
 - 认证服务器及用户名；
-- `wget` 请求退出状态；
+- 认证请求工具的退出状态；
 - 认证服务器返回数据大小。
 
 密码不会写入日志。
 
-最后一次认证请求的原始返回内容及 `wget` stderr会保存到：
+最后一次认证请求的原始返回内容及标准错误输出会保存到以下文件。启用网卡绑定时，历史文件名 `last_wget_stderr.txt` 用于保存 `curl` 的标准错误输出。
 
 ```text
 /data/last_response.txt
@@ -260,7 +279,7 @@ security_opt:
     - no-new-privileges:true
 ```
 
-`NET_RAW` 仅用于执行 `ping`。脚本不需要 `NET_ADMIN`，也不会修改 OpenWrt 路由、防火墙或网络接口配置。
+`NET_RAW` 用于执行 `ping` 和绑定网卡。脚本不需要 `NET_ADMIN`，也不会修改 OpenWrt 路由、防火墙或网络接口配置。
 
 `/tmp` 使用 1 MiB tmpfs，认证过程中的临时返回文件不会持久写入容器根文件系统。
 

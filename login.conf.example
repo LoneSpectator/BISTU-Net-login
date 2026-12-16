@@ -10,6 +10,10 @@ PASSWORD=your_password
 # LOG_RETENTION_DAYS=7
 # DEBUG=false
 
+# Optional Linux interface for both connectivity checks and portal requests.
+# Leave unset/empty to follow the system routing policy.
+# BIND_INTERFACE=phy0-sta0
+
 # Optional manual overrides.
 # Leave them unset/empty to auto-detect from the route to AUTH_SERVER_IP.
 # CLIENT_IP=10.153.123.123
