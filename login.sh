@@ -21,6 +21,7 @@ LOOP_INTERVAL_SECONDS="60"
 PING_IP="223.6.6.6"
 LOG_RETENTION_DAYS="7"
 DEBUG="false"
+BIND_INTERFACE=""
 CLIENT_IP=""
 CLIENT_MAC=""
 
@@ -131,6 +132,9 @@ load_config() {
             DEBUG)
                 DEBUG="$value"
                 ;;
+            BIND_INTERFACE)
+                BIND_INTERFACE="$value"
+                ;;
             CLIENT_IP)
                 CLIENT_IP="$value"
                 ;;
@@ -168,6 +172,10 @@ validate_config() {
     fi
     validate_positive_integer "$LOOP_INTERVAL_SECONDS" "LOOP_INTERVAL_SECONDS"
     validate_positive_integer "$LOG_RETENTION_DAYS" "LOG_RETENTION_DAYS"
+
+    if [ -n "$BIND_INTERFACE" ]; then
+        command -v curl >/dev/null 2>&1 || fatal "BIND_INTERFACE requires curl."
+    fi
 }
 
 normalize_mac() {
@@ -205,10 +213,18 @@ detect_client_network() {
     DETECTED_IP=""
     DETECTED_MAC=""
 
-    route_line="$(ip route get "$AUTH_SERVER_IP" 2>/dev/null | sed -n '1p')"
+    set -- "$AUTH_SERVER_IP"
+    if [ -n "$BIND_INTERFACE" ]; then
+        set -- "$@" oif "$BIND_INTERFACE"
+    fi
+    route_line="$(ip route get "$@" 2>/dev/null | sed -n '1p')"
     if [ -n "$route_line" ]; then
         DETECTED_INTERFACE="$(printf '%s\n' "$route_line" | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
         DETECTED_IP="$(printf '%s\n' "$route_line" | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')"
+    fi
+
+    if [ -n "$BIND_INTERFACE" ] && [ "$DETECTED_INTERFACE" != "$BIND_INTERFACE" ]; then
+        return 1
     fi
 
     if [ -n "$CLIENT_IP" ]; then
@@ -240,11 +256,16 @@ build_login_url() {
 check_online() {
     ping_attempt=1
     PING_ATTEMPTS_USED=0
+    set -- -c 1 -W 2
+    if [ -n "$BIND_INTERFACE" ]; then
+        ip link show dev "$BIND_INTERFACE" >/dev/null 2>&1 || return 1
+        set -- "$@" -I "$BIND_INTERFACE"
+    fi
 
     while [ "$ping_attempt" -le "$PING_CHECK_ATTEMPTS" ]; do
         PING_ATTEMPTS_USED="$ping_attempt"
 
-        if ping -c 1 -W 2 "$PING_IP" >/dev/null 2>&1; then
+        if ping "$@" "$PING_IP" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -267,7 +288,11 @@ cleanup_old_logs() {
 
 attempt_login() {
     if ! detect_client_network; then
-        log_message "ERROR" "Cannot determine client IP/MAC for authentication. Set CLIENT_IP and/or CLIENT_MAC in $CONFIG_FILE if auto-detection is not suitable."
+        if [ -n "$BIND_INTERFACE" ]; then
+            log_message "ERROR" "No usable route or client IP/MAC for $AUTH_SERVER_IP via BIND_INTERFACE=$BIND_INTERFACE."
+        else
+            log_message "ERROR" "Cannot determine client IP/MAC for authentication. Set CLIENT_IP and/or CLIENT_MAC in $CONFIG_FILE if auto-detection is not suitable."
+        fi
         return 1
     fi
 
@@ -276,16 +301,22 @@ attempt_login() {
     build_login_url
 
     response_tmp="/tmp/bistu-login-response.$$"
-    wget_log_tmp="/tmp/bistu-login-wget.$$"
-    rm -f "$response_tmp" "$wget_log_tmp"
+    request_log_tmp="/tmp/bistu-login-request.$$"
+    rm -f "$response_tmp" "$request_log_tmp"
 
     debug_message "Portal request: server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, username=$USERNAME, client_ip=$DETECTED_IP, client_mac=$DETECTED_MAC"
 
-    wget --no-check-certificate -T 30 -O "$response_tmp" "$LOGIN_URL" > /dev/null 2> "$wget_log_tmp"
-    wget_status=$?
+    if [ -n "$BIND_INTERFACE" ]; then
+        request_tool=curl
+        curl -q -4 --interface "if!$BIND_INTERFACE" --noproxy '*' --insecure --fail --silent --show-error --max-time 30 -o "$response_tmp" -- "$LOGIN_URL" > /dev/null 2> "$request_log_tmp"
+    else
+        request_tool=wget
+        wget --no-check-certificate -T 30 -O "$response_tmp" "$LOGIN_URL" > /dev/null 2> "$request_log_tmp"
+    fi
+    request_status=$?
 
     if [ "$DEBUG_ENABLED" -eq 1 ]; then
-        # Retain the raw response body and wget stderr from the most recent authentication request for troubleshooting.
+        # Keep the historical stderr filename for existing deployments.
 
         if [ -f "$response_tmp" ]; then
             cp "$response_tmp" "$LAST_RESPONSE_FILE"
@@ -293,23 +324,23 @@ attempt_login() {
             : > "$LAST_RESPONSE_FILE"
         fi
 
-        if [ -f "$wget_log_tmp" ]; then
-            cp "$wget_log_tmp" "$LAST_WGET_STDERR_FILE"
+        if [ -f "$request_log_tmp" ]; then
+            cp "$request_log_tmp" "$LAST_WGET_STDERR_FILE"
         else
             : > "$LAST_WGET_STDERR_FILE"
         fi
 
         response_bytes="$(wc -c < "$LAST_RESPONSE_FILE" | tr -d ' ')"
-        wget_stderr_bytes="$(wc -c < "$LAST_WGET_STDERR_FILE" | tr -d ' ')"
+        request_stderr_bytes="$(wc -c < "$LAST_WGET_STDERR_FILE" | tr -d ' ')"
 
-        debug_message "Portal response saved: file=$LAST_RESPONSE_FILE, bytes=${response_bytes:-0}, wget_exit=$wget_status"
-        debug_message "wget stderr saved: file=$LAST_WGET_STDERR_FILE, bytes=${wget_stderr_bytes:-0}"
+        debug_message "Portal response saved: file=$LAST_RESPONSE_FILE, bytes=${response_bytes:-0}, ${request_tool}_exit=$request_status"
+        debug_message "$request_tool stderr saved: file=$LAST_WGET_STDERR_FILE, bytes=${request_stderr_bytes:-0}"
     fi
 
-    rm -f "$response_tmp" "$wget_log_tmp"
+    rm -f "$response_tmp" "$request_log_tmp"
 
-    if [ "$wget_status" -ne 0 ]; then
-        log_message "ERROR" "Portal request failed; wget exit code: $wget_status"
+    if [ "$request_status" -ne 0 ]; then
+        log_message "ERROR" "Portal request failed; $request_tool exit code: $request_status"
         return 1
     fi
 
@@ -347,6 +378,9 @@ if [ "$DEBUG_ENABLED" -eq 0 ]; then
 fi
 
 log_message "INFO" "BISTU login service started."
+if [ -n "$BIND_INTERFACE" ]; then
+    log_message "INFO" "Using configured network interface: $BIND_INTERFACE."
+fi
 debug_message "Configuration: auth_server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, interval=${LOOP_INTERVAL_SECONDS}s, ping_ip=$PING_IP, log_retention=${LOG_RETENTION_DAYS}d, debug=$DEBUG, client_ip=${CLIENT_IP:-auto}, client_mac=${CLIENT_MAC:-auto}"
 
 while [ "$RUNNING" -eq 1 ]; do
