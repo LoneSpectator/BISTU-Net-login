@@ -24,14 +24,18 @@ DEBUG="false"
 BIND_INTERFACE=""
 CLIENT_IP=""
 CLIENT_MAC=""
+IPV6_LOGIN="true"
+CLIENT_IPV6=""
 
 DEBUG_ENABLED=0
+IPV6_LOGIN_ENABLED=1
 RUNNING=1
 SLEEP_PID=""
 LAST_STATE="unknown"
 LAST_CLEANUP_DATE=""
 PING_CHECK_ATTEMPTS=3
 PING_ATTEMPTS_USED=0
+IPV6_PROBE_IP="2400:3200::1"
 
 log_message() {
     level="$1"
@@ -141,10 +145,17 @@ load_config() {
             CLIENT_MAC)
                 CLIENT_MAC="$value"
                 ;;
+            IPV6_LOGIN)
+                IPV6_LOGIN="$value"
+                ;;
+            CLIENT_IPV6)
+                CLIENT_IPV6="$value"
+                ;;
         esac
     done < "$CONFIG_FILE"
 
     DEBUG_ENABLED="$(normalize_bool "$DEBUG")"
+    IPV6_LOGIN_ENABLED="$(normalize_bool "$IPV6_LOGIN")"
 }
 
 validate_positive_integer() {
@@ -196,7 +207,7 @@ validate_mac() {
 # spaces, &, =, # and other characters safely without Python/Perl/curl.
 url_encode() {
     raw_value="$1"
-    hex_value="$(printf '%s' "$raw_value" | od -An -tx1 | tr -d ' \n')"
+    hex_value="$(printf '%s' "$raw_value" | od -An -v -tx1 | tr -d ' \n')"
     encoded_value=""
 
     while [ -n "$hex_value" ]; do
@@ -208,10 +219,35 @@ url_encode() {
     printf '%s' "$encoded_value"
 }
 
+detect_client_ipv6() {
+    [ "$IPV6_LOGIN_ENABLED" -eq 1 ] || return 0
+    if [ -n "$CLIENT_IPV6" ]; then
+        DETECTED_IPV6="$CLIENT_IPV6"
+        return 0
+    fi
+    [ -n "$DETECTED_INTERFACE" ] || return 0
+
+    preferred_ipv6="$(ip -6 route get "$IPV6_PROBE_IP" oif "$DETECTED_INTERFACE" 2>/dev/null |
+        awk 'NR == 1 {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')"
+    DETECTED_IPV6="$(ip -6 addr show dev "$DETECTED_INTERFACE" scope global 2>/dev/null |
+        awk -v preferred="$preferred_ipv6" '
+            $1 == "inet6" && $2 ~ /^[23]/ && $0 !~ / (tentative|dadfailed|deprecated)( |$)/ {
+                split($2, address, "/")
+                if (address[1] == preferred) {
+                    selected = address[1]
+                    exit
+                }
+                if (selected == "") selected = address[1]
+            }
+            END {if (selected != "") print selected}
+        ')"
+}
+
 detect_client_network() {
     DETECTED_INTERFACE=""
     DETECTED_IP=""
     DETECTED_MAC=""
+    DETECTED_IPV6=""
 
     set -- "$AUTH_SERVER_IP"
     if [ -n "$BIND_INTERFACE" ]; then
@@ -243,7 +279,7 @@ detect_client_network() {
     [ -n "$DETECTED_IP" ] || return 1
     validate_mac "$DETECTED_MAC" || return 1
 
-    return 0
+    detect_client_ipv6
 }
 
 build_login_url() {
@@ -251,21 +287,27 @@ build_login_url() {
     encoded_password="$(url_encode "$PASSWORD")"
 
     LOGIN_URL="https://${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}/eportal/portal/login?callback=dr1004&login_method=1&user_account=%2C0%2C${encoded_username}&user_password=${encoded_password}&wlan_user_ip=${DETECTED_IP}&wlan_user_mac=${DETECTED_MAC}&wlan_vlan_id=0&wlan_ac_ip=&wlan_ac_name=&authex_enable=undefined&jsVersion=4.2.1&terminal_type=1&lang=zh-cn&v=1907&lang=zh"
+    if [ -n "$DETECTED_IPV6" ]; then
+        LOGIN_URL="${LOGIN_URL}&wlan_user_ipv6=$(url_encode "$DETECTED_IPV6")"
+    fi
 }
 
-check_online() {
+check_ping_target() {
+    PING_CHECK_TARGET="$1"
+    ping_interface="$2"
+    shift 2
     ping_attempt=1
     PING_ATTEMPTS_USED=0
-    set -- -c 1 -W 2
-    if [ -n "$BIND_INTERFACE" ]; then
-        ip link show dev "$BIND_INTERFACE" >/dev/null 2>&1 || return 1
-        set -- "$@" -I "$BIND_INTERFACE"
+    set -- "$@" -c 1 -W 2
+    if [ -n "$ping_interface" ]; then
+        ip link show dev "$ping_interface" >/dev/null 2>&1 || return 1
+        set -- "$@" -I "$ping_interface"
     fi
 
     while [ "$ping_attempt" -le "$PING_CHECK_ATTEMPTS" ]; do
         PING_ATTEMPTS_USED="$ping_attempt"
 
-        if ping "$@" "$PING_IP" >/dev/null 2>&1; then
+        if ping "$@" "$PING_CHECK_TARGET" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -273,6 +315,16 @@ check_online() {
     done
 
     return 1
+}
+
+check_online() {
+    check_ping_target "$PING_IP" "$BIND_INTERFACE" || return 1
+
+    if [ "$IPV6_LOGIN_ENABLED" -eq 1 ] && detect_client_network && [ -n "$DETECTED_IPV6" ]; then
+        check_ping_target "$IPV6_PROBE_IP" "$DETECTED_INTERFACE" -6
+        return $?
+    fi
+    return 0
 }
 
 cleanup_old_logs() {
@@ -296,7 +348,7 @@ attempt_login() {
         return 1
     fi
 
-    debug_message "Network detection: interface=${DETECTED_INTERFACE:-unknown}, client_ip=$DETECTED_IP, client_mac=$DETECTED_MAC, ip_override=$([ -n "$CLIENT_IP" ] && printf yes || printf no), mac_override=$([ -n "$CLIENT_MAC" ] && printf yes || printf no)"
+    debug_message "Network detection: interface=${DETECTED_INTERFACE:-unknown}, client_ip=$DETECTED_IP, client_ipv6=${DETECTED_IPV6:-none}, client_mac=$DETECTED_MAC, ip_override=$([ -n "$CLIENT_IP" ] && printf yes || printf no), mac_override=$([ -n "$CLIENT_MAC" ] && printf yes || printf no)"
 
     build_login_url
 
@@ -353,7 +405,7 @@ attempt_login() {
         return 0
     fi
 
-    log_message "WARN" "Internet is still unavailable after portal login."
+    log_message "WARN" "Connectivity check to $PING_CHECK_TARGET still fails after portal login."
     LAST_STATE="offline"
     return 1
 }
@@ -381,21 +433,21 @@ log_message "INFO" "BISTU login service started."
 if [ -n "$BIND_INTERFACE" ]; then
     log_message "INFO" "Using configured network interface: $BIND_INTERFACE."
 fi
-debug_message "Configuration: auth_server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, interval=${LOOP_INTERVAL_SECONDS}s, ping_ip=$PING_IP, log_retention=${LOG_RETENTION_DAYS}d, debug=$DEBUG, client_ip=${CLIENT_IP:-auto}, client_mac=${CLIENT_MAC:-auto}"
+debug_message "Configuration: auth_server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, interval=${LOOP_INTERVAL_SECONDS}s, ping_ip=$PING_IP, log_retention=${LOG_RETENTION_DAYS}d, debug=$DEBUG, client_ip=${CLIENT_IP:-auto}, client_ipv6=${CLIENT_IPV6:-auto}, ipv6_login=$IPV6_LOGIN, client_mac=${CLIENT_MAC:-auto}"
 
 while [ "$RUNNING" -eq 1 ]; do
     cleanup_old_logs
 
     if check_online; then
-        debug_message "Connectivity check succeeded: ping_ip=$PING_IP, attempts=$PING_ATTEMPTS_USED/$PING_CHECK_ATTEMPTS"
+        debug_message "Connectivity check succeeded: ping_ip=$PING_CHECK_TARGET, attempts=$PING_ATTEMPTS_USED/$PING_CHECK_ATTEMPTS"
         if [ "$LAST_STATE" != "online" ]; then
             log_message "INFO" "Internet connection is available."
         fi
         LAST_STATE="online"
     else
-        debug_message "Connectivity check failed: ping_ip=$PING_IP, attempts=$PING_ATTEMPTS_USED/$PING_CHECK_ATTEMPTS"
+        debug_message "Connectivity check failed: ping_ip=$PING_CHECK_TARGET, attempts=$PING_ATTEMPTS_USED/$PING_CHECK_ATTEMPTS"
         if [ "$LAST_STATE" != "offline" ]; then
-            log_message "WARN" "Internet connection is unavailable; starting portal login."
+            log_message "WARN" "Connectivity check to $PING_CHECK_TARGET failed; starting portal login."
         fi
         LAST_STATE="offline"
         attempt_login || true

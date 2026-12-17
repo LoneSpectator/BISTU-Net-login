@@ -18,3 +18,8 @@ PASSWORD=your_password
 # Leave them unset/empty to auto-detect from the route to AUTH_SERVER_IP.
 # CLIENT_IP=10.153.123.123
 # CLIENT_MAC=9f:c5:a6:0c:61:9b
+
+# IPv6 login is enabled by default. Set to false to omit IPv6 from login.
+# IPV6_LOGIN=true
+# Leave unset to detect a public IPv6 address on the campus interface.
+# CLIENT_IPV6=2001:db8::123
