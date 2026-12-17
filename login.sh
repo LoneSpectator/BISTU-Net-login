@@ -19,6 +19,7 @@ AUTH_SERVER_IP="10.144.49.2"
 AUTH_SERVER_PORT="802"
 LOOP_INTERVAL_SECONDS="60"
 PING_IP="223.6.6.6"
+PING_IPV6="2400:3200::1"
 LOG_RETENTION_DAYS="7"
 DEBUG="false"
 BIND_INTERFACE=""
@@ -35,7 +36,6 @@ LAST_STATE="unknown"
 LAST_CLEANUP_DATE=""
 PING_CHECK_ATTEMPTS=3
 PING_ATTEMPTS_USED=0
-IPV6_PROBE_IP="2400:3200::1"
 
 log_message() {
     level="$1"
@@ -130,6 +130,9 @@ load_config() {
             PING_IP|PING_TARGET)
                 PING_IP="$value"
                 ;;
+            PING_IPV6)
+                PING_IPV6="$value"
+                ;;
             LOG_RETENTION_DAYS)
                 LOG_RETENTION_DAYS="$value"
                 ;;
@@ -176,6 +179,9 @@ validate_config() {
     [ -n "$PASSWORD" ] || fatal "PASSWORD is required."
     [ -n "$AUTH_SERVER_IP" ] || fatal "AUTH_SERVER_IP cannot be empty."
     [ -n "$PING_IP" ] || fatal "PING_IP cannot be empty."
+    if [ "$IPV6_LOGIN_ENABLED" -eq 1 ] && [ -z "$PING_IPV6" ]; then
+        fatal "PING_IPV6 cannot be empty when IPv6 login is enabled."
+    fi
 
     validate_positive_integer "$AUTH_SERVER_PORT" "AUTH_SERVER_PORT"
     if [ "$AUTH_SERVER_PORT" -gt 65535 ]; then
@@ -227,7 +233,7 @@ detect_client_ipv6() {
     fi
     [ -n "$DETECTED_INTERFACE" ] || return 0
 
-    preferred_ipv6="$(ip -6 route get "$IPV6_PROBE_IP" oif "$DETECTED_INTERFACE" 2>/dev/null |
+    preferred_ipv6="$(ip -6 route get "$PING_IPV6" oif "$DETECTED_INTERFACE" 2>/dev/null |
         awk 'NR == 1 {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')"
     DETECTED_IPV6="$(ip -6 addr show dev "$DETECTED_INTERFACE" scope global 2>/dev/null |
         awk -v preferred="$preferred_ipv6" '
@@ -321,7 +327,7 @@ check_online() {
     check_ping_target "$PING_IP" "$BIND_INTERFACE" || return 1
 
     if [ "$IPV6_LOGIN_ENABLED" -eq 1 ] && detect_client_network && [ -n "$DETECTED_IPV6" ]; then
-        check_ping_target "$IPV6_PROBE_IP" "$DETECTED_INTERFACE" -6
+        check_ping_target "$PING_IPV6" "$DETECTED_INTERFACE" -6
         return $?
     fi
     return 0
@@ -433,7 +439,7 @@ log_message "INFO" "BISTU login service started."
 if [ -n "$BIND_INTERFACE" ]; then
     log_message "INFO" "Using configured network interface: $BIND_INTERFACE."
 fi
-debug_message "Configuration: auth_server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, interval=${LOOP_INTERVAL_SECONDS}s, ping_ip=$PING_IP, log_retention=${LOG_RETENTION_DAYS}d, debug=$DEBUG, client_ip=${CLIENT_IP:-auto}, client_ipv6=${CLIENT_IPV6:-auto}, ipv6_login=$IPV6_LOGIN, client_mac=${CLIENT_MAC:-auto}"
+debug_message "Configuration: auth_server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, interval=${LOOP_INTERVAL_SECONDS}s, ping_ip=$PING_IP, ping_ipv6=$PING_IPV6, log_retention=${LOG_RETENTION_DAYS}d, debug=$DEBUG, client_ip=${CLIENT_IP:-auto}, client_ipv6=${CLIENT_IPV6:-auto}, ipv6_login=$IPV6_LOGIN, client_mac=${CLIENT_MAC:-auto}"
 
 while [ "$RUNNING" -eq 1 ]; do
     cleanup_old_logs

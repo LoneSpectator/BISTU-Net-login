@@ -137,7 +137,8 @@ BISTU_LOGIN_IMAGE=ghcr.io/lonespectator/bistu-net-login:latest \
 | `AUTH_SERVER_IP` | `10.144.49.2` | 校园网认证服务器 IP ，默认为新校区无线网，新校区有线网修改为10.144.0.3。老校区有线：192.168.211.3；老校区无线：10.1.206.13。 |
 | `AUTH_SERVER_PORT` | `802` | 服务器认证端口，非必要勿修改 |
 | `LOOP_INTERVAL_SECONDS` | `60` | 两次联网状态检测之间的间隔秒数 |
-| `PING_IP` | `223.6.6.6` | 用于判断互联网是否已经连通的目标 IP |
+| `PING_IP` | `223.6.6.6` | 默认用于 IPv4 连通性探测的目标 IP |
+| `PING_IPV6` | `2400:3200::1` | 用于 IPv6 连通性探测的目标 IPv6 地址 |
 | `LOG_RETENTION_DAYS` | `7` | 日志保留天数 |
 | `DEBUG` | `false` | 是否开启详细调试日志 |
 | `BIND_INTERFACE` | 空 | 指定联网探测和认证使用的 Linux 网卡名，留空时沿用系统路由 |
@@ -157,6 +158,7 @@ PASSWORD=your_password
 # AUTH_SERVER_PORT=802
 # LOOP_INTERVAL_SECONDS=60
 # PING_IP=223.6.6.6
+# PING_IPV6=2400:3200::1
 # LOG_RETENTION_DAYS=7
 # DEBUG=false
 
@@ -184,7 +186,7 @@ MAC 地址中的 `:`、`-` 或 `.` 会在发送认证请求前自动去除并转
 
 默认从校园网认证出口查找公网 IPv6 地址，优先使用内核为 IPv6 公网探测选择的源地址。只有链路本地地址（如 `fe80::/10`）或没有检测到公网地址时，只进行 IPv4 探测和认证。填写 `CLIENT_IPV6` 可覆盖检测结果，`IPV6_LOGIN=false` 的优先级更高。
 
-有可用的客户端 IPv6 地址时，IPv4 探测成功后还会用同一校园网出口向 `2400:3200::1` 发起 IPv6 ping。IPv4 已经在线、IPv6 探测失败时也会尝试登录，认证请求通过 `wlan_user_ipv6` 同时提交客户端的 IPv6 地址。IPv6 探测需要当前系统的 `ping` 支持 `-6` 和 `-I`。
+有可用的客户端 IPv6 地址时，IPv4 探测成功后还会用同一校园网出口向 `PING_IPV6` 指定的地址发起 IPv6 ping。默认地址为 `2400:3200::1`，可在 `login.conf` 中改成校园网出口能稳定 ping 通的公网 IPv6 地址。IPv4 已经在线、IPv6 探测失败时也会尝试登录，认证请求通过 `wlan_user_ipv6` 同时提交客户端的 IPv6 地址。IPv6 探测需要当前系统的 `ping` 支持 `-6` 和 `-I`。
 
 ### 指定网卡
 
