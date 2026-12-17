@@ -13,7 +13,7 @@ PASSWORD=your_password
 
 # Optional Linux interface for both connectivity checks and portal requests.
 # Leave unset/empty to follow the system routing policy.
-# BIND_INTERFACE=phy0-sta0
+# BIND_INTERFACE=eth0
 
 # Optional manual overrides.
 # Leave them unset/empty to auto-detect from the route to AUTH_SERVER_IP.
