@@ -163,7 +163,7 @@ PASSWORD=your_password
 # DEBUG=false
 
 # 可选。指定联网探测和认证使用的网卡
-# BIND_INTERFACE=phy0-sta0
+# BIND_INTERFACE=eth0
 
 # 留空或不填写时自动检测
 # CLIENT_IP=10.153.123.123
