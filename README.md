@@ -10,8 +10,9 @@
 - **无需 cron**：PID 1 直接运行检测 → 登录 → `sleep` 循环，不依赖额外定时服务。
 - **多架构镜像**：GitHub Actions 自动构建 `amd64`、`arm64`、`arm/v7` 和 `arm/v6` 镜像。
 - **自动检测 IP/MAC**：根据到认证服务器的实际路由自动判断出口接口、IPv4 地址和 MAC 地址。
+- **IPv6 认证**：默认自动检测校园网出口的公网 IPv6 地址。检测到地址后，同时检查 IPv4 和 IPv6 连通性，并在认证请求中提交 IPv6 地址。
 - **可选网卡绑定**：在 `login.conf` 中设置 `BIND_INTERFACE`，让联网探测和认证请求使用指定网卡。
-- **支持强制覆盖**：`CLIENT_IP` 和 `CLIENT_MAC` 可以分别覆盖自动检测结果。
+- **支持强制覆盖**：`CLIENT_IP`、`CLIENT_IPV6` 和 `CLIENT_MAC` 可以分别覆盖自动检测结果。
 - **外部配置文件**：统一从 `/data/login.conf` 读取配置。
 - **双路日志**：日志同时输出到容器标准输出和 `/data/log/YYYY-MM-DD.log`。
 - **自动日志清理**：默认保留最近 7 天的日志，可配置。
@@ -136,12 +137,15 @@ BISTU_LOGIN_IMAGE=ghcr.io/lonespectator/bistu-net-login:latest \
 | `AUTH_SERVER_IP` | `10.144.49.2` | 校园网认证服务器 IP ，默认为新校区无线网，新校区有线网修改为10.144.0.3。老校区有线：192.168.211.3；老校区无线：10.1.206.13。 |
 | `AUTH_SERVER_PORT` | `802` | 服务器认证端口，非必要勿修改 |
 | `LOOP_INTERVAL_SECONDS` | `60` | 两次联网状态检测之间的间隔秒数 |
-| `PING_IP` | `223.6.6.6` | 用于判断互联网是否已经连通的目标 IP |
+| `PING_IP` | `223.6.6.6` | 默认用于 IPv4 连通性探测的目标 IP |
+| `PING_IPV6` | `2400:3200::1` | 用于 IPv6 连通性探测的目标 IPv6 地址 |
 | `LOG_RETENTION_DAYS` | `7` | 日志保留天数 |
 | `DEBUG` | `false` | 是否开启详细调试日志 |
 | `BIND_INTERFACE` | 空 | 指定联网探测和认证使用的 Linux 网卡名，留空时沿用系统路由 |
 | `CLIENT_IP` | 自动检测 | 强制指定提交给认证服务器的客户端 IPv4 地址 |
 | `CLIENT_MAC` | 自动检测 | 强制指定提交给认证服务器的客户端 MAC 地址 |
+| `IPV6_LOGIN` | `true` | 启用 IPv6 检测和认证。设为 `false` 时仅检查 IPv4 并省略 IPv6 认证参数 |
+| `CLIENT_IPV6` | 自动检测 | 指定要提交的客户端 IPv6 地址，填写地址本身，省略前缀长度 |
 
 完整示例：
 
@@ -154,6 +158,7 @@ PASSWORD=your_password
 # AUTH_SERVER_PORT=802
 # LOOP_INTERVAL_SECONDS=60
 # PING_IP=223.6.6.6
+# PING_IPV6=2400:3200::1
 # LOG_RETENTION_DAYS=7
 # DEBUG=false
 
@@ -163,6 +168,10 @@ PASSWORD=your_password
 # 留空或不填写时自动检测
 # CLIENT_IP=10.153.123.123
 # CLIENT_MAC=9f:c5:a6:0c:61:9b
+
+# IPv6 默认启用，设置为 false 可强制关闭
+# IPV6_LOGIN=true
+# CLIENT_IPV6=2001:db8::123
 ```
 
 `CLIENT_IP` 和 `CLIENT_MAC` 可以独立设置。例如，只指定 MAC 而让脚本自动检测 IP：
@@ -173,6 +182,12 @@ CLIENT_MAC=9f:c5:a6:0c:61:9b
 
 MAC 地址中的 `:`、`-` 或 `.` 会在发送认证请求前自动去除并转换为小写格式。
 
+### IPv6 认证
+
+默认从校园网认证出口查找公网 IPv6 地址，优先使用内核为 IPv6 公网探测选择的源地址。只有链路本地地址（如 `fe80::/10`）或没有检测到公网地址时，只进行 IPv4 探测和认证。填写 `CLIENT_IPV6` 可覆盖检测结果，`IPV6_LOGIN=false` 的优先级更高。
+
+有可用的客户端 IPv6 地址时，IPv4 探测成功后还会用同一校园网出口向 `PING_IPV6` 指定的地址发起 IPv6 ping。默认地址为 `2400:3200::1`，可在 `login.conf` 中改成校园网出口能稳定 ping 通的公网 IPv6 地址。IPv4 已经在线、IPv6 探测失败时也会尝试登录，认证请求通过 `wlan_user_ipv6` 同时提交客户端的 IPv6 地址。IPv6 探测需要当前系统的 `ping` 支持 `-6` 和 `-I`。
+
 ### 指定网卡
 
 有多个出口时，可以在 `/data/login.conf` 中填写 Linux 网卡名。例如，OpenWrt 的校园网无线接口实际设备名是 `phy0-sta0` 时，填写：
@@ -181,7 +196,7 @@ MAC 地址中的 `:`、`-` 或 `.` 会在发送认证请求前自动去除并转
 BIND_INTERFACE=phy0-sta0
 ```
 
-重启容器后，联网探测和认证请求会绑定到该网卡，自动检测客户端 IP/MAC 时也会使用该网卡。`CLIENT_IP` 和 `CLIENT_MAC` 仍可覆盖提交给认证服务器的值。指定网卡缺失或没有可用路由时，本轮请求失败，服务会在下轮继续尝试。容器继续使用 `network_mode: host`，绑定仅作用于本服务的请求。
+重启容器后，联网探测和认证请求会绑定到该网卡，自动检测客户端 IPv4、IPv6 和 MAC 地址时也会使用该网卡。`CLIENT_IP`、`CLIENT_IPV6` 和 `CLIENT_MAC` 仍可覆盖提交给认证服务器的值。指定网卡缺失或没有可用路由时，本轮请求失败，服务会在下轮继续尝试。容器继续使用 `network_mode: host`，绑定仅作用于本服务的请求。
 
 该网卡需要有到认证服务器和 `PING_IP` 的 IPv4 路由。在多出口的 OpenWrt 上，可用 `ip -4 route get 223.6.6.6 oif phy0-sta0` 检查绑定网卡后的探测路由，按需替换地址与设备名。直接运行 `login.sh` 时，绑定功能需要支持 `oif` 的 `ip`、支持 `-I` 的 `ping` 和 `curl`。容器镜像已内置这些工具。
 
@@ -199,6 +214,7 @@ ip route get 10.144.49.2
 
 - 出口网络接口；
 - 对应 IPv4 source address；
+- 启用 IPv6 认证时，出口接口上的公网 IPv6 地址；
 - 对应接口的 MAC 地址。
 
 由于校园网认证请求中需要使用真实校园网侧客户端 IP/MAC，因此默认使用：
@@ -209,7 +225,7 @@ network_mode: host
 
 如果使用普通 Docker bridge 网络，容器通常只能检测到 Docker 虚拟接口及其内部地址，可能导致校园网认证失败。
 
-如果 OpenWrt 的 VLAN、Bridge、多 WAN、策略路由等配置导致自动检测结果不符合实际认证要求，可以在 `login.conf` 中使用 `CLIENT_IP` 和/或 `CLIENT_MAC` 强制覆盖。
+如果 OpenWrt 的 VLAN、Bridge、多 WAN、策略路由等配置导致自动检测结果不符合实际认证要求，可以在 `login.conf` 中分别用 `CLIENT_IP`、`CLIENT_IPV6`、`CLIENT_MAC` 覆盖相应地址。
 
 ## 日志
 
@@ -248,8 +264,8 @@ DEBUG=true
 
 - 每轮联网检测结果；
 - 检测到的出口接口；
-- 最终使用的客户端 IP/MAC；
-- IP/MAC 是否来自手动覆盖；
+- 最终使用的客户端 IPv4、IPv6 和 MAC 地址；
+- 配置里的地址覆盖值和已使用的 IPv4、MAC 覆盖状态；
 - 认证服务器及用户名；
 - 认证请求工具的退出状态；
 - 认证服务器返回数据大小。
