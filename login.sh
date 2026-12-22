@@ -289,12 +289,19 @@ detect_client_network() {
 }
 
 build_login_url() {
+    request_ipv4="$DETECTED_IP"
+    request_ipv6=""
+    if [ "$1" = "IPv6" ]; then
+        request_ipv4=""
+        request_ipv6="$DETECTED_IPV6"
+    fi
+
     encoded_username="$(url_encode "$USERNAME")"
     encoded_password="$(url_encode "$PASSWORD")"
 
-    LOGIN_URL="https://${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}/eportal/portal/login?callback=dr1004&login_method=1&user_account=%2C0%2C${encoded_username}&user_password=${encoded_password}&wlan_user_ip=${DETECTED_IP}&wlan_user_mac=${DETECTED_MAC}&wlan_vlan_id=0&wlan_ac_ip=&wlan_ac_name=&authex_enable=undefined&jsVersion=4.2.1&terminal_type=1&lang=zh-cn&v=1907&lang=zh"
-    if [ -n "$DETECTED_IPV6" ]; then
-        LOGIN_URL="${LOGIN_URL}&wlan_user_ipv6=$(url_encode "$DETECTED_IPV6")"
+    LOGIN_URL="https://${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}/eportal/portal/login?callback=dr1004&login_method=1&user_account=%2C0%2C${encoded_username}&user_password=${encoded_password}&wlan_user_ip=${request_ipv4}&wlan_user_mac=${DETECTED_MAC}&wlan_vlan_id=0&wlan_ac_ip=&wlan_ac_name=&authex_enable=undefined&jsVersion=4.2.1&terminal_type=1&lang=zh-cn&v=1907&lang=zh"
+    if [ -n "$request_ipv6" ]; then
+        LOGIN_URL="${LOGIN_URL}&wlan_user_ipv6=$(url_encode "$request_ipv6")"
     fi
 }
 
@@ -324,9 +331,11 @@ check_ping_target() {
 }
 
 check_online() {
+    PING_CHECK_FAMILY="IPv4"
     check_ping_target "$PING_IP" "$BIND_INTERFACE" || return 1
 
     if [ "$IPV6_LOGIN_ENABLED" -eq 1 ] && detect_client_network && [ -n "$DETECTED_IPV6" ]; then
+        PING_CHECK_FAMILY="IPv6"
         check_ping_target "$PING_IPV6" "$DETECTED_INTERFACE" -6
         return $?
     fi
@@ -345,6 +354,7 @@ cleanup_old_logs() {
 }
 
 attempt_login() {
+    login_family="$1"
     if ! detect_client_network; then
         if [ -n "$BIND_INTERFACE" ]; then
             log_message "ERROR" "No usable route or client IP/MAC for $AUTH_SERVER_IP via BIND_INTERFACE=$BIND_INTERFACE."
@@ -356,13 +366,17 @@ attempt_login() {
 
     debug_message "Network detection: interface=${DETECTED_INTERFACE:-unknown}, client_ip=$DETECTED_IP, client_ipv6=${DETECTED_IPV6:-none}, client_mac=$DETECTED_MAC, ip_override=$([ -n "$CLIENT_IP" ] && printf yes || printf no), mac_override=$([ -n "$CLIENT_MAC" ] && printf yes || printf no)"
 
-    build_login_url
+    if [ "$login_family" = "IPv6" ] && [ -z "$DETECTED_IPV6" ]; then
+        debug_message "IPv6 address is no longer available on the authentication interface."
+        return 1
+    fi
+    build_login_url "$login_family"
 
     response_tmp="/tmp/bistu-login-response.$$"
     request_log_tmp="/tmp/bistu-login-request.$$"
     rm -f "$response_tmp" "$request_log_tmp"
 
-    debug_message "Portal request: server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, username=$USERNAME, client_ip=$DETECTED_IP, client_mac=$DETECTED_MAC"
+    debug_message "Portal request: server=${AUTH_SERVER_IP}:${AUTH_SERVER_PORT}, username=$USERNAME, client_ip=${request_ipv4:-none}, client_mac=$DETECTED_MAC, family=$login_family, client_ipv6=${request_ipv6:-none}"
 
     if [ -n "$BIND_INTERFACE" ]; then
         request_tool=curl
@@ -402,7 +416,7 @@ attempt_login() {
         return 1
     fi
 
-    log_message "INFO" "Portal request completed."
+    log_message "INFO" "Portal request completed for $login_family."
 
     sleep 5
     if check_online; then
@@ -453,10 +467,10 @@ while [ "$RUNNING" -eq 1 ]; do
     else
         debug_message "Connectivity check failed: ping_ip=$PING_CHECK_TARGET, attempts=$PING_ATTEMPTS_USED/$PING_CHECK_ATTEMPTS"
         if [ "$LAST_STATE" != "offline" ]; then
-            log_message "WARN" "Connectivity check to $PING_CHECK_TARGET failed; starting portal login."
+            log_message "WARN" "Connectivity check to $PING_CHECK_TARGET failed; starting $PING_CHECK_FAMILY portal login."
         fi
         LAST_STATE="offline"
-        attempt_login || true
+        attempt_login "$PING_CHECK_FAMILY" || true
     fi
 
     [ "$RUNNING" -eq 1 ] || break
